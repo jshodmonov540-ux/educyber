@@ -1,0 +1,335 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: pca_postgres_prod
+    restart: always
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB is required}
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    volumes:
+      - postgres_prod_data:/var/lib/postgresql/data
+      - ./infrastructure/docker/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    mem_limit: 2g
+    cpus: 1.5
+    networks:
+      - pca_data_net
+
+  redis:
+    image: redis:7-alpine
+    container_name: pca_redis_prod
+    restart: always
+    command: ["redis-server", "/usr/local/etc/redis/redis.conf", "--requirepass", "${REDIS_PASSWORD:?REDIS_PASSWORD is required}"]
+    volumes:
+      - redis_prod_data:/data
+      - ./infrastructure/docker/redis/redis.prod.conf:/usr/local/etc/redis/redis.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a ${REDIS_PASSWORD} ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    mem_limit: 768m
+    cpus: 0.5
+    networks:
+      - pca_data_net
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: pca_backend_prod
+    restart: always
+    environment:
+      APP_ENV: production
+      SERVICE_ROLE: api
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD}@redis:6379/1
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD}@redis:6379/2
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}
+      FLAG_HMAC_SECRET: ${FLAG_HMAC_SECRET:?FLAG_HMAC_SECRET is required}
+      REQUIRE_SUBSCRIPTION_FOR_ADVANCED_LABS: "true"
+      FRONTEND_URL: ${FRONTEND_URL:?FRONTEND_URL is required}
+      PAYME_MERCHANT_ID: ${PAYME_MERCHANT_ID:-}
+      PAYME_SECRET_KEY: ${PAYME_SECRET_KEY:-}
+      PAYME_SANDBOX: ${PAYME_SANDBOX:-true}
+      CLICK_SERVICE_ID: ${CLICK_SERVICE_ID:-}
+      CLICK_MERCHANT_ID: ${CLICK_MERCHANT_ID:-}
+      CLICK_SECRET_KEY: ${CLICK_SECRET_KEY:-}
+      CLICK_SANDBOX: ${CLICK_SANDBOX:-true}
+    volumes:
+      - ./backend:/app:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    mem_limit: 1g
+    cpus: 1.0
+    networks:
+      - pca_edge_net
+      - pca_data_net
+
+  celery_worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: pca_celery_worker_prod
+    restart: always
+    command: ["celery", "-A", "backend.app.core.celery_app", "worker", "--loglevel=info"]
+    environment:
+      APP_ENV: production
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      REDIS_HOST: redis
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD}@redis:6379/1
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD}@redis:6379/2
+    volumes:
+      - ./backend:/app:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    mem_limit: 512m
+    cpus: 0.5
+    networks:
+      - pca_data_net
+
+  celery_beat:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: pca_celery_beat_prod
+    restart: always
+    command: ["celery", "-A", "backend.app.core.celery_app", "beat", "--loglevel=info", "-s", "/tmp/celerybeat-schedule"]
+    environment:
+      APP_ENV: production
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD}@redis:6379/1
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD}@redis:6379/2
+    volumes:
+      - ./backend:/app:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      redis:
+        condition: service_healthy
+    mem_limit: 256m
+    cpus: 0.25
+    networks:
+      - pca_data_net
+
+  docker_lab_worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: pca_docker_lab_worker_prod
+    restart: always
+    command: ["celery", "-A", "backend.app.core.celery_app", "worker", "-Q", "docker_labs", "--loglevel=info"]
+    environment:
+      APP_ENV: production
+      SERVICE_ROLE: docker_worker
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      REDIS_HOST: redis
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD}@redis:6379/1
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD}@redis:6379/2
+      DOCKER_MODE: REAL_DOCKER
+      ALLOW_DOCKER_SIMULATION: "false"
+      DOCKER_WORKER_SECRET: ${DOCKER_WORKER_SECRET:?DOCKER_WORKER_SECRET is required}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./backend:/app:ro
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    mem_limit: 1g
+    cpus: 1.0
+    networks:
+      - pca_data_net
+
+  vm_worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: pca_vm_worker_prod
+    restart: always
+    command: ["celery", "-A", "backend.app.core.celery_app", "worker", "-Q", "vm_labs", "--loglevel=info"]
+    environment:
+      APP_ENV: production
+      SERVICE_ROLE: vm_worker
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      REDIS_HOST: redis
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD}@redis:6379/1
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD}@redis:6379/2
+      VM_PROVIDER_TYPE: ${VM_PROVIDER_TYPE:-simulation}
+      ALLOW_VM_SIMULATION: ${ALLOW_VM_SIMULATION:-false}
+      VM_WORKER_SECRET: ${VM_WORKER_SECRET:?VM_WORKER_SECRET is required}
+      PROXMOX_HOST: ${PROXMOX_HOST:-}
+      PROXMOX_USER: ${PROXMOX_USER:-}
+      PROXMOX_TOKEN_NAME: ${PROXMOX_TOKEN_NAME:-}
+      PROXMOX_TOKEN_VALUE: ${PROXMOX_TOKEN_VALUE:-}
+      PROXMOX_VERIFY_SSL: "true"
+    volumes:
+      - ./backend:/app:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    mem_limit: 512m
+    cpus: 0.5
+    networks:
+      - pca_data_net
+
+  ssh_gateway:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: pca_ssh_gateway_prod
+    restart: always
+    command: ["uvicorn", "backend.app.vm_engine.ssh_gateway.app:ssh_gateway_app", "--host", "0.0.0.0", "--port", "8022"]
+    environment:
+      APP_ENV: production
+      SERVICE_ROLE: ssh_gateway
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      FRONTEND_URL: ${FRONTEND_URL}
+      ALLOWED_VM_SUBNETS: ${ALLOWED_VM_SUBNETS:?ALLOWED_VM_SUBNETS is required}
+      ALLOWED_SSH_PORTS: "22"
+      SSH_GATEWAY_PRIVATE_KEY_PATH: /run/secrets/vm_ssh_key
+    volumes:
+      - ./backend:/app:ro
+      - ./infrastructure/secrets/vm_ssh_key:/run/secrets/vm_ssh_key:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8022/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    mem_limit: 512m
+    cpus: 0.5
+    networks:
+      - pca_edge_net
+      - pca_data_net
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: pca_frontend_prod
+    restart: always
+    environment:
+      NODE_ENV: production
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:?NEXT_PUBLIC_API_URL is required}
+      NEXT_PUBLIC_WS_URL: ${NEXT_PUBLIC_WS_URL:?NEXT_PUBLIC_WS_URL is required}
+    depends_on:
+      backend:
+        condition: service_healthy
+    mem_limit: 1g
+    cpus: 1.0
+    networks:
+      - pca_edge_net
+
+  reverse_proxy:
+    image: nginx:1.27-alpine
+    container_name: pca_reverse_proxy_prod
+    restart: always
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./infrastructure/docker/nginx/nginx.prod.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - backend
+      - ssh_gateway
+      - frontend
+    mem_limit: 256m
+    cpus: 0.5
+    networks:
+      - pca_edge_net
+
+volumes:
+  postgres_prod_data:
+  redis_prod_data:
+
+networks:
+  pca_edge_net:
+    driver: bridge
+  pca_data_net:
+    driver: bridge
+    internal: true

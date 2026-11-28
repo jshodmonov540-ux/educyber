@@ -1,0 +1,48 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+__pycache__/
+*.py[cod]
+*$py.class
+.env
+.env.local
+.env.*.local
+*.log
+
+# Build outputs
+.next/
+out/
+build/
+dist/
+
+# Python virtual environment
+venv/
+.venv/
+env/
+
+# IDE & OS
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Testing & Caches
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Databases & Local Storage
+*.db
+*.sqlite
+*.sqlite3
+backend/storage/
+
+# Secrets & Certificates
+.env.prod
+.env.production
+infrastructure/secrets/
+*.pem
+*.key
